@@ -236,40 +236,49 @@ async def change_status(
         update_fields['cancelled_at'] = now
         update_fields['cancel_reason'] = payload.note or 'cancelled'
 
-    # Атомарный переход: параллельный запрос с тем же from_status получит 409.
-    updated = await bookings_col.find_one_and_update(
-        {'_id': booking_id, 'status': from_status},
-        {'$set': update_fields},
-        return_document=ReturnDocument.AFTER,
-    )
-    if updated is None:
-        raise HTTPException(status_code=409, detail='Booking status changed concurrently')
+    log_doc = {
+        'booking_id': booking_id,
+        'from_status': from_status,
+        'to_status': to_status,
+        'changed_by': str(user['_id']),
+        'changed_at': now,
+        'note': payload.note,
+    }
 
+    async def _apply_status(session=None):
+        updated = await bookings_col.find_one_and_update(
+            {'_id': booking_id, 'status': from_status},
+            {'$set': update_fields},
+            return_document=ReturnDocument.AFTER,
+            session=session,
+        )
+        if updated is None:
+            raise HTTPException(status_code=409, detail='Booking status changed concurrently')
+        await status_logs_col.insert_one(log_doc, session=session)
+
+    # Статус и журнал меняются в одной транзакции (требование ТЗ).
+    # mongomock не поддерживает сессии — там выполняем без транзакции.
     try:
-        await status_logs_col.insert_one({
-            'booking_id': booking_id,
-            'from_status': from_status,
-            'to_status': to_status,
-            'changed_by': str(user['_id']),
-            'changed_at': now,
-            'note': payload.note,
-        })
-    except Exception:
-        # Компенсирующая операция: возвращаем статус, если журнал не записался.
-        rollback = {'$set': {
-            'status': from_status,
-            'updated_at': booking.get('updated_at'),
-            'held_until': booking.get('held_until'),
-        }}
-        unset = {}
-        if to_status == 'confirmed':
-            unset = {'confirmed_at': '', 'confirmed_by': ''}
-        if to_status == 'cancelled':
-            unset = {'cancelled_at': '', 'cancel_reason': ''}
-        if unset:
-            rollback['$unset'] = unset
-        await bookings_col.update_one({'_id': booking_id, 'status': to_status}, rollback)
-        raise HTTPException(status_code=500, detail='Failed to write status log')
+        session = await bookings_col.database.client.start_session()
+    except NotImplementedError:
+        session = None
+
+    if session is None:
+        try:
+            await _apply_status(session=None)
+        except HTTPException:
+            raise
+        except Exception:
+            raise HTTPException(status_code=500, detail='Failed to write status log')
+    else:
+        try:
+            async with session:
+                async with session.start_transaction():
+                    await _apply_status(session=session)
+        except HTTPException:
+            raise
+        except Exception:
+            raise HTTPException(status_code=500, detail='Failed to write status log')
 
     return {'ok': True, 'status': to_status}
 
